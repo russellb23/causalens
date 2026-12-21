@@ -81,6 +81,80 @@ pub enum Method {
     Fges,
     Lingam,
 }
+
+/// Rule for identifying unshielded colliders after skeleton discovery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ColliderRule {
+    /// Orient when the middle node is absent from the separating sets.
+    Sepset,
+    /// Compare maximum independence p-values with and without the middle node.
+    MaxP,
+    /// Also identify definite noncolliders before applying Meek rules.
+    DefiniteMaxP,
+}
+/// Conflict resolution for unshielded colliders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ColliderPriority {
+    Overwrite,
+    Bidirected,
+    Preserve,
+    Strongest,
+    StrongestWithoutMiddle,
+}
+/// Options for the PC orientation phase.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct PcOptions {
+    pub rule: ColliderRule,
+    pub priority: ColliderPriority,
+}
+impl Default for PcOptions {
+    fn default() -> Self {
+        Self { rule: ColliderRule::Sepset, priority: ColliderPriority::Preserve }
+    }
+}
+/// Endpoint type for a discovered edge. Bidirected edges indicate conflicting orientations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EdgeKind {
+    Directed,
+    Undirected,
+    Bidirected,
+}
+/// An edge in a PC result. Directed edges point from source to target.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PcEdge {
+    pub source: String,
+    pub target: String,
+    pub kind: EdgeKind,
+}
+/// Full orientation result, including conflicting bidirected edges.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PcResult {
+    pub nodes: Vec<String>,
+    pub edges: Vec<PcEdge>,
+}
+impl PcResult {
+    /// Convert to the library graph, which cannot represent bidirected conflicts.
+    pub fn to_graph(&self, orient_dag: bool) -> Result<Graph> {
+        let mut edges = vec![];
+        for edge in &self.edges {
+            if edge.kind == EdgeKind::Bidirected {
+                return Err(
+                    "bidirected conflict cannot be represented as a Graph; inspect PcResult".into()
+                );
+            }
+            edges.push((edge.source.clone(), edge.target.clone()));
+            if edge.kind == EdgeKind::Undirected {
+                edges.push((edge.target.clone(), edge.source.clone()));
+            }
+        }
+        let graph = Graph { nodes: self.nodes.clone(), edges };
+        if orient_dag {
+            crate::graph::pdag_to_dag(&graph)
+        } else {
+            Ok(graph)
+        }
+    }
+}
 /// Validate discovery inputs and extract metric columns within the row limit.
 fn columns(f: &Frame, c: &DiscoveryConfig) -> Result<Vec<Vec<f64>>> {
     f.validate()?;
@@ -209,95 +283,323 @@ fn make_graph(names: &[String], a: &[Vec<bool>]) -> Graph {
     }
     Graph { nodes: names.to_vec(), edges }
 }
-/// Orient a skeleton using colliders and domain constraints.
+/// Internal PDAG with distinct directed and undirected edges.
+struct Pdag {
+    directed: Vec<Vec<bool>>,
+    undirected: Vec<Vec<bool>>,
+    bidirected: Vec<Vec<bool>>,
+}
+impl Pdag {
+    /// Initialize a PDAG from an undirected skeleton.
+    fn new(s: &[Vec<bool>]) -> Self {
+        Self {
+            directed: vec![vec![false; s.len()]; s.len()],
+            undirected: s.to_vec(),
+            bidirected: vec![vec![false; s.len()]; s.len()],
+        }
+    }
+    /// Test adjacency regardless of edge orientation.
+    fn adjacent(&self, i: usize, j: usize) -> bool {
+        self.undirected[i][j] || self.directed[i][j] || self.directed[j][i] || self.bidirected[i][j]
+    }
+    /// Orient an undirected edge if knowledge and acyclicity permit it.
+    fn orient(&mut self, i: usize, j: usize, names: &[String], knowledge: &Knowledge) -> bool {
+        if
+            !self.undirected[i][j] ||
+            !knowledge.allowed(&names[i], &names[j]) ||
+            reaches(&self.directed, j, i)
+        {
+            return false;
+        }
+        self.undirected[i][j] = false;
+        self.undirected[j][i] = false;
+        self.directed[i][j] = true;
+        true
+    }
+    /// Apply a collider endpoint using the selected conflict policy.
+    fn collider_edge(
+        &mut self,
+        i: usize,
+        j: usize,
+        names: &[String],
+        knowledge: &Knowledge,
+        priority: ColliderPriority
+    ) {
+        if !knowledge.allowed(&names[i], &names[j]) {
+            return;
+        }
+        if self.directed[j][i] {
+            match priority {
+                ColliderPriority::Overwrite => {
+                    self.directed[j][i] = false;
+                    self.undirected[i][j] = true;
+                    self.undirected[j][i] = true;
+                }
+                ColliderPriority::Bidirected => {
+                    self.directed[j][i] = false;
+                    self.bidirected[i][j] = true;
+                    self.bidirected[j][i] = true;
+                    return;
+                }
+                _ => {
+                    return;
+                }
+            }
+        }
+        self.orient(i, j, names, knowledge);
+    }
+    /// Apply Meek rules until no edge can be oriented. Definite mode restricts
+    /// unshielded triples to those classified by DefiniteMaxP.
+    fn meek(
+        &mut self,
+        names: &[String],
+        knowledge: &Knowledge,
+        definite: Option<(&[(usize, usize, usize)], &[(usize, usize, usize)])>
+    ) {
+        let n = names.len();
+        let triple = |a: usize, b: usize, c: usize| (a.min(c), b, a.max(c));
+        loop {
+            let mut changed = false;
+            for i in 0..n {
+                for j in 0..n {
+                    if !self.undirected[i][j] {
+                        continue;
+                    }
+                    // R1: k -> i -- j with k and j nonadjacent.
+                    let r1 = (0..n).any(
+                        |k|
+                            k != j &&
+                            self.directed[k][i] &&
+                            !self.adjacent(k, j) &&
+                            definite.is_none_or(|(_, non)| non.contains(&triple(k, i, j)))
+                    );
+                    // R2: i -> k -> j and i -- j.
+                    let r2 = (0..n).any(|k| self.directed[i][k] && self.directed[k][j]);
+                    // R3: i -- k -> j <- l -- i, with k and l nonadjacent.
+                    let r3 = (0..n).any(
+                        |k|
+                            self.undirected[i][k] &&
+                            self.directed[k][j] &&
+                            (k + 1..n).any(
+                                |l|
+                                    self.undirected[i][l] &&
+                                    self.directed[l][j] &&
+                                    !self.adjacent(k, l) &&
+                                    definite.is_none_or(
+                                        |(uc, non)|
+                                            uc.contains(&triple(k, j, l)) &&
+                                            non.contains(&triple(k, i, l))
+                                    )
+                            )
+                    );
+                    if r1 || r2 || r3 {
+                        changed |= self.orient(i, j, names, knowledge);
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+    /// Preserve all endpoint types in a public result.
+    fn result(&self, names: &[String]) -> PcResult {
+        let mut edges = vec![];
+        for i in 0..names.len() {
+            for j in i + 1..names.len() {
+                let (source, target, kind) = if self.directed[i][j] {
+                    (i, j, EdgeKind::Directed)
+                } else if self.directed[j][i] {
+                    (j, i, EdgeKind::Directed)
+                } else if self.undirected[i][j] {
+                    (i, j, EdgeKind::Undirected)
+                } else if self.bidirected[i][j] {
+                    (i, j, EdgeKind::Bidirected)
+                } else {
+                    continue;
+                };
+                edges.push(PcEdge {
+                    source: names[source].clone(),
+                    target: names[target].clone(),
+                    kind,
+                });
+            }
+        }
+        PcResult { nodes: names.to_vec(), edges }
+    }
+}
+/// Evaluate maximum CI p-values over all neighbor subsets, with and without the middle.
+fn collider_p(x: &[Vec<f64>], s: &[Vec<bool>], i: usize, j: usize, k: usize) -> Result<(f64, f64)> {
+    let mut with = 0f64;
+    let mut without = 0f64;
+    for endpoint in [i, k] {
+        let neighbors: Vec<_> = (0..s.len())
+            .filter(|&v| s[endpoint][v] && v != i && v != k)
+            .collect();
+        if neighbors.len() > 16 {
+            return Err("MaxP orientation supports at most 16 neighbors per endpoint".into());
+        }
+        for size in 0..=neighbors.len() {
+            combinations(neighbors.len(), size, |indices| {
+                let z: Vec<&[f64]> = indices
+                    .iter()
+                    .map(|&v| x[neighbors[v]].as_slice())
+                    .collect();
+                let p = fisher_p(partial(&x[i], &x[k], &z), x[i].len(), size);
+                if indices.iter().any(|&v| neighbors[v] == j) {
+                    with = with.max(p);
+                } else {
+                    without = without.max(p);
+                }
+                false
+            });
+        }
+    }
+    Ok((with, without))
+}
+/// Apply background knowledge, unshielded collider orientation, and Meek closure.
 fn orient(
     names: &[String],
     s: &[Vec<bool>],
     sep: &[Vec<Vec<usize>>],
-    c: &DiscoveryConfig
-) -> Result<Graph> {
+    c: &DiscoveryConfig,
+    x: &[Vec<f64>],
+    options: PcOptions
+) -> Result<PcResult> {
     let n = names.len();
-    let mut a = vec![vec![false;n];n];
-    let mut und = s.to_vec();
-    let mut direct = |i: usize, j: usize| {
-        a[i][j] = true;
-        und[i][j] = false;
-        und[j][i] = false;
-    };
+    let mut p = Pdag::new(s);
+    // Knowledge is applied before collider discovery.
     for i in 0..n {
         for j in 0..n {
-            if
-                s[i][j] &&
-                !c.knowledge.allowed(&names[j], &names[i]) &&
-                c.knowledge.allowed(&names[i], &names[j])
-            {
-                direct(i, j);
+            if p.undirected[i][j] && !c.knowledge.allowed(&names[j], &names[i]) {
+                p.orient(i, j, names, &c.knowledge);
             }
         }
     }
-    for (x, y) in &c.knowledge.requires {
+    for (a, b) in &c.knowledge.requires {
         let i = names
             .iter()
-            .position(|v| v == x)
+            .position(|v| v == a)
             .unwrap();
         let j = names
             .iter()
-            .position(|v| v == y)
+            .position(|v| v == b)
             .unwrap();
-        direct(i, j);
+        if !p.directed[i][j] && !p.orient(i, j, names, &c.knowledge) {
+            return Err(
+                format!("required edge {a} -> {b} conflicts with the skeleton or creates a cycle")
+            );
+        }
     }
+    let mut colliders = vec![];
+    let mut definite_non = vec![];
+    let mut definite_uc = vec![];
     for mid in 0..n {
         for i in 0..n {
             for j in i + 1..n {
-                if
-                    i != mid &&
-                    j != mid &&
-                    s[i][mid] &&
-                    s[j][mid] &&
-                    !s[i][j] &&
-                    !sep[i][j].contains(&mid) &&
-                    und[i][mid] &&
-                    und[j][mid] &&
-                    c.knowledge.allowed(&names[i], &names[mid]) &&
-                    c.knowledge.allowed(&names[j], &names[mid])
+                if i == mid || j == mid || !s[i][mid] || !s[j][mid] || s[i][j] {
+                    continue;
+                }
+                let (with, without) = if
+                    options.rule != ColliderRule::Sepset ||
+                    matches!(
+                        options.priority,
+                        ColliderPriority::Strongest | ColliderPriority::StrongestWithoutMiddle
+                    )
                 {
-                    a[i][mid] = true;
-                    a[j][mid] = true;
-                    und[i][mid] = false;
-                    und[mid][i] = false;
-                    und[j][mid] = false;
-                    und[mid][j] = false;
+                    collider_p(x, s, i, mid, j)?
+                } else {
+                    (0.0, 0.0)
+                };
+                let is_collider = match options.rule {
+                    ColliderRule::Sepset => !sep[i][j].contains(&mid),
+                    ColliderRule::MaxP => without > with,
+                    ColliderRule::DefiniteMaxP =>
+                        with <= c.alpha && (without > c.alpha || without > with),
+                };
+                if options.rule == ColliderRule::DefiniteMaxP && !is_collider && without <= c.alpha {
+                    definite_non.push((i, mid, j));
+                }
+                if is_collider {
+                    let score = match options.priority {
+                        ColliderPriority::Strongest => with,
+                        ColliderPriority::StrongestWithoutMiddle => -without,
+                        _ => 0.0,
+                    };
+                    colliders.push((i, mid, j, score));
                 }
             }
         }
     }
-    for i in 0..n {
-        for j in 0..n {
-            if und[i][j] && c.knowledge.allowed(&names[i], &names[j]) {
-                a[i][j] = true;
-            }
+    if
+        matches!(
+            options.priority,
+            ColliderPriority::Strongest | ColliderPriority::StrongestWithoutMiddle
+        )
+    {
+        colliders.sort_by(|a, b| a.3.total_cmp(&b.3));
+    }
+    for (i, mid, j, _) in colliders {
+        if
+            !c.knowledge.allowed(&names[i], &names[mid]) ||
+            !c.knowledge.allowed(&names[j], &names[mid])
+        {
+            continue;
+        }
+        if
+            matches!(
+                options.priority,
+                ColliderPriority::Preserve |
+                    ColliderPriority::Strongest |
+                    ColliderPriority::StrongestWithoutMiddle
+            ) &&
+            (p.directed[mid][i] || p.directed[mid][j])
+        {
+            continue;
+        }
+        p.collider_edge(i, mid, names, &c.knowledge, options.priority);
+        p.collider_edge(j, mid, names, &c.knowledge, options.priority);
+        if p.directed[i][mid] && p.directed[j][mid] {
+            definite_uc.push((i, mid, j));
         }
     }
-    let g = make_graph(names, &a);
-    if c.orient_dag {
-        let dag = crate::graph::pdag_to_dag(&g)?;
-        if dag.edges.iter().any(|(u, v)| !c.knowledge.allowed(u, v)) {
-            return Err("DAG extension conflicts with domain knowledge".into());
-        }
-        Ok(dag)
-    } else {
-        Ok(g)
+    if options.rule == ColliderRule::DefiniteMaxP {
+        p.meek(names, &c.knowledge, Some((&definite_uc, &definite_non)));
     }
+    p.meek(names, &c.knowledge, None);
+    Ok(p.result(names))
 }
 /// Stable skeleton discovery with Gaussian partial-correlation tests and collider orientation.
 /// Discover a causal graph using stable PC skeleton discovery.
 pub fn pc(frame: &Frame, c: &DiscoveryConfig) -> Result<Graph> {
+    pc_with_options(frame, c, PcOptions::default())?.to_graph(c.orient_dag)
+}
+/// Run PC with configurable collider rules and preserve endpoint types in the result.
+pub fn pc_with_options(frame: &Frame, c: &DiscoveryConfig, options: PcOptions) -> Result<PcResult> {
+    if
+        options.rule == ColliderRule::DefiniteMaxP &&
+        matches!(options.priority, ColliderPriority::Overwrite | ColliderPriority::Bidirected)
+    {
+        return Err("definite MaxP requires a priority of Preserve or Strongest".into());
+    }
     let x = columns(frame, c)?;
     let n = x.len();
     let mut s = vec![vec![true;n];n];
     let mut sep = vec![vec![Vec::new();n];n];
     for i in 0..n {
         s[i][i] = false;
+    }
+    // A pair forbidden in both directions cannot be adjacent.
+    for i in 0..n {
+        for j in i + 1..n {
+            if
+                !c.knowledge.allowed(&frame.columns[i], &frame.columns[j]) &&
+                !c.knowledge.allowed(&frame.columns[j], &frame.columns[i])
+            {
+                s[i][j] = false;
+                s[j][i] = false;
+            }
+        }
     }
     for k in 0..=c.max_conditioning.min(n.saturating_sub(2)) {
         let old = s.clone();
@@ -306,28 +608,43 @@ pub fn pc(frame: &Frame, c: &DiscoveryConfig) -> Result<Graph> {
                 if !old[i][j] {
                     continue;
                 }
-                let neigh: Vec<_> = (0..n).filter(|&t| t != j && old[i][t]).collect();
-                if neigh.len() < k {
+                if
+                    c.knowledge.requires
+                        .iter()
+                        .any(
+                            |(a, b)|
+                                (a == &frame.columns[i] && b == &frame.columns[j]) ||
+                                (a == &frame.columns[j] && b == &frame.columns[i])
+                        )
+                {
                     continue;
                 }
-                let mut found = vec![];
-                let independent = combinations(neigh.len(), k, |idx| {
-                    let z: Vec<&[f64]> = idx
-                        .iter()
-                        .map(|&v| x[neigh[v]].as_slice())
+                let mut found = Vec::new();
+                let mut independent = false;
+                // Stable PC tests neighborhoods of both endpoints at each depth.
+                for endpoint in [i, j] {
+                    let neigh: Vec<_> = (0..n)
+                        .filter(|&t| t != i && t != j && old[endpoint][t])
                         .collect();
-                    let p = fisher_p(partial(&x[i], &x[j], &z), x[i].len(), k);
-                    if p > c.alpha {
-                        found = idx
-                            .iter()
-                            .map(|&v| neigh[v])
-                            .collect();
-                        true
-                    } else {
-                        false
+                    if neigh.len() < k {
+                        continue;
                     }
-                });
+                    combinations(neigh.len(), k, |idx| {
+                        let z: Vec<&[f64]> = idx
+                            .iter()
+                            .map(|&v| x[neigh[v]].as_slice())
+                            .collect();
+                        let p = fisher_p(partial(&x[i], &x[j], &z), x[i].len(), k);
+                        if p > c.alpha {
+                            independent = true;
+                            found.extend(idx.iter().map(|&v| neigh[v]));
+                        }
+                        false
+                    });
+                }
                 if independent {
+                    found.sort_unstable();
+                    found.dedup();
                     s[i][j] = false;
                     s[j][i] = false;
                     sep[i][j] = found.clone();
@@ -336,7 +653,7 @@ pub fn pc(frame: &Frame, c: &DiscoveryConfig) -> Result<Graph> {
             }
         }
     }
-    orient(&frame.columns, &s, &sep, c)
+    orient(&frame.columns, &s, &sep, c, &x, options)
 }
 
 /// Compute a penalized Gaussian regression score.
@@ -736,6 +1053,117 @@ pub fn equivalence_search(frame: &Frame, c: &DiscoveryConfig) -> Result<Graph> {
 mod tests {
     use super::*;
 
+    fn skeleton(n: usize, edges: &[(usize, usize)]) -> Vec<Vec<bool>> {
+        let mut s = vec![vec![false;n];n];
+        for &(a, b) in edges {
+            s[a][b] = true;
+            s[b][a] = true;
+        }
+        s
+    }
+    #[test]
+    fn meek_rules_propagate_to_fixed_point() {
+        let names: Vec<_> = (0..5).map(|i| i.to_string()).collect();
+        let knowledge = Knowledge::default();
+        // R1 followed by R2.
+        let mut p = Pdag::new(
+            &skeleton(
+                5,
+                &[
+                    (0, 1),
+                    (1, 2),
+                    (2, 3),
+                    (1, 3),
+                    (3, 4),
+                ]
+            )
+        );
+        assert!(p.orient(0, 1, &names, &knowledge));
+        p.meek(&names, &knowledge, None);
+        assert!(p.directed[1][2] && p.directed[1][3] && p.directed[3][4]);
+        // R3: two nonadjacent parents of 3, both joined to 0.
+        let mut q = Pdag::new(
+            &skeleton(
+                4,
+                &[
+                    (0, 1),
+                    (0, 2),
+                    (0, 3),
+                    (1, 3),
+                    (2, 3),
+                ]
+            )
+        );
+        assert!(q.orient(1, 3, &names, &knowledge));
+        assert!(q.orient(2, 3, &names, &knowledge));
+        q.meek(&names[..4], &knowledge, None);
+        assert!(q.directed[0][3]);
+    }
+    #[test]
+    fn collider_priorities_preserve_endpoint_types() {
+        let names = vec!["a".into(), "b".into(), "c".into()];
+        let mut p = Pdag::new(
+            &skeleton(
+                3,
+                &[
+                    (0, 1),
+                    (1, 2),
+                ]
+            )
+        );
+        let k = Knowledge::default();
+        p.collider_edge(0, 1, &names, &k, ColliderPriority::Bidirected);
+        p.collider_edge(1, 0, &names, &k, ColliderPriority::Bidirected);
+        assert!(p.bidirected[0][1]);
+        assert!(p.result(&names).to_graph(false).is_err());
+    }
+    #[test]
+    fn collider_and_knowledge_orientation() {
+        let names = vec!["a".into(), "b".into(), "c".into()];
+        let s = skeleton(
+            3,
+            &[
+                (0, 1),
+                (1, 2),
+            ]
+        );
+        let sep = vec![vec![vec![];3];3];
+        let x = vec![vec![0.,1.,2.,3.];3];
+        let config = DiscoveryConfig { orient_dag: false, ..Default::default() };
+        let result = orient(&names, &s, &sep, &config, &x, PcOptions::default()).unwrap();
+        assert!(
+            result.edges
+                .iter()
+                .any(|e| e.source == "a" && e.target == "b" && e.kind == EdgeKind::Directed)
+        );
+        assert!(
+            result.edges
+                .iter()
+                .any(|e| e.source == "c" && e.target == "b" && e.kind == EdgeKind::Directed)
+        );
+        let config = DiscoveryConfig {
+            knowledge: Knowledge { roots: vec!["b".into()], ..Default::default() },
+            ..config
+        };
+        let result = orient(&names, &s, &sep, &config, &x, PcOptions::default()).unwrap();
+        assert!(result.edges.iter().all(|e| e.source == "b"));
+    }
+    #[test]
+    fn pc_rules_and_invalid_priority() {
+        for rule in [ColliderRule::Sepset, ColliderRule::MaxP, ColliderRule::DefiniteMaxP] {
+            let result = pc_with_options(&frame(), &DiscoveryConfig::default(), PcOptions {
+                rule,
+                priority: ColliderPriority::Preserve,
+            }).unwrap();
+            assert_eq!(result.nodes, frame().columns);
+        }
+        assert!(
+            pc_with_options(&frame(), &DiscoveryConfig::default(), PcOptions {
+                rule: ColliderRule::DefiniteMaxP,
+                priority: ColliderPriority::Bidirected,
+            }).is_err()
+        );
+    }
     fn frame() -> Frame {
         Frame {
             columns: vec!["x".into(), "y".into(), "z".into()],
