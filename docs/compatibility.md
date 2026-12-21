@@ -22,11 +22,8 @@ background threads. Call them from a blocking worker when integrating with an
 asynchronous runtime. Reuse fitted models rather than retraining on each
 incident. Set explicit seeds for repeatable runs within this implementation.
 
-## Known differences
+## Current status and To be implemented
 
-* The reference PC implementation uses a full causal-learn orientation pipeline. The Rust version
-  uses collider orientation and deterministic acyclic orientation for remaining
-  edges. It does not guarantee the same CPDAG or DAG.
 * The equivalence search enumerates covered reversals and scores candidate DAGs
   with Gaussian BIC. It is bounded for small graphs and is not Tetrad FGES.
 * The statistical detector returns row indices instead of timestamps and
