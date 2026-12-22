@@ -3,7 +3,8 @@
 CausaLens is a standalone, typed Rust library for metric-based root cause analysis
  of incidents. Trying to match the capabilities of pyRCA. This is still at the
 early stages of development. PRs, RFPs, RFCs welcome.
-Use the crate directly in a Rust application.
+Use the crate directly in a Rust application. Consider giving it a star if you
+find this useful.
 
 ## Use
 
