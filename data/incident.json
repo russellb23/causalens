@@ -1,0 +1,16 @@
+{
+  "normal": {
+    "columns": ["database", "api", "latency"],
+    "rows": [[10,20,30],[11,22,33],[9,18,27],[12,24,36],[10,21,31]]
+  },
+  "incident": {
+    "columns": ["database", "api", "latency"],
+    "rows": [[40,80,120],[45,90,135],[50,100,150],[55,110,165]]
+  },
+  "graph": {
+    "nodes": ["database", "api", "latency"],
+    "edges": [["database","api"],["api","latency"]]
+  },
+  "detector": { "default_sigma": 3.0 },
+  "walk": { "num_steps": 20, "num_repeats": 100, "seed": 42 }
+}
