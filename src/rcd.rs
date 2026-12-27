@@ -3,7 +3,7 @@ use crate::{ Frame, Result, stats::quantile };
 use rand::{ seq::SliceRandom, SeedableRng };
 use rand_chacha::ChaCha8Rng;
 use serde::{ Deserialize, Serialize };
-use std::collections::HashMap;
+use std::collections::{ BTreeMap, HashMap };
 use statrs::distribution::{ ChiSquared, ContinuousCDF };
 
 /// Strategy used to discretize each metric before conditional independence tests.
@@ -32,6 +32,30 @@ pub struct RcdConfig {
     /// Discretization strategy. Defaults to quantiles for existing configurations.
     #[serde(default)]
     pub bin_strategy: BinStrategy,
+    /// Number of within-stratum permutations for sparse tables.
+    #[serde(default = "default_permutations")]
+    pub permutations: usize,
+    /// Minimum expected cell count for the asymptotic test.
+    #[serde(default = "default_expected")]
+    pub min_expected: f64,
+    /// Maximum fraction of active cells below min_expected.
+    #[serde(default = "default_sparse_fraction")]
+    pub max_sparse_fraction: f64,
+    /// Maximum distinct conditional tests per run.
+    #[serde(default = "default_test_limit")]
+    pub max_ci_tests: usize,
+}
+fn default_permutations() -> usize {
+    499
+}
+fn default_expected() -> f64 {
+    5.0
+}
+fn default_sparse_fraction() -> f64 {
+    0.2
+}
+fn default_test_limit() -> usize {
+    10_000
 }
 /// Construct default root-cause discovery parameters.
 impl Default for RcdConfig {
@@ -48,6 +72,10 @@ impl Default for RcdConfig {
             max_conditioning: 2,
             seed: 0,
             bin_strategy: BinStrategy::Quantile,
+            permutations: default_permutations(),
+            min_expected: default_expected(),
+            max_sparse_fraction: default_sparse_fraction(),
+            max_ci_tests: default_test_limit(),
         }
     }
 }
@@ -117,56 +145,130 @@ fn nearest_center(value: f64, centers: &[f64]) -> usize {
     }
     lo
 }
-/// Compute a conditional chi-square independence p-value for discretized data.
-fn chi_p(rows: &[Vec<usize>], x: usize, y: usize, z: &[usize], bins: usize) -> f64 {
-    let mut groups: HashMap<Vec<usize>, Vec<usize>> = HashMap::new();
-    for r in rows {
-        let key = z
-            .iter()
-            .map(|&i| r[i])
-            .collect();
-        groups.entry(key).or_insert_with(|| vec![0;bins*bins])[r[x] * bins + r[y]] += 1;
+/// Conditional Pearson test with a stratified permutation fallback.
+/// None means no within-stratum variation supports a test.
+fn chi_p(
+    rows: &[Vec<usize>],
+    x: usize,
+    y: usize,
+    z: &[usize],
+    bins: usize,
+    c: &RcdConfig
+) -> Option<f64> {
+    struct Stratum {
+        x: Vec<usize>,
+        y: Vec<usize>,
+        expected: Vec<f64>,
     }
-    let (mut chi, mut df) = (0.0, 0usize);
-    for cells in groups.values() {
+    fn statistic(s: &Stratum, ys: &[usize], bins: usize) -> f64 {
+        let mut cells = vec![0usize;bins*bins];
+        for (&a, &b) in s.x.iter().zip(ys) {
+            cells[a * bins + b] += 1;
+        }
+        cells
+            .iter()
+            .zip(&s.expected)
+            .filter(|(_, e)| **e > 0.0)
+            .map(|(&v, &e)| ((v as f64) - e).powi(2) / e)
+            .sum()
+    }
+    let mut groups: BTreeMap<Vec<usize>, Vec<(usize, usize)>> = BTreeMap::new();
+    for r in rows {
+        groups
+            .entry(
+                z
+                    .iter()
+                    .map(|&i| r[i])
+                    .collect()
+            )
+            .or_default()
+            .push((r[x], r[y]));
+    }
+    let (mut df, mut small, mut active) = (0usize, 0usize, 0usize);
+    let mut strata = vec![];
+    let mut below_one = false;
+    for pairs in groups.values() {
         let mut a = vec![0usize;bins];
         let mut b = vec![0usize;bins];
-        for i in 0..bins {
-            for j in 0..bins {
-                a[i] += cells[i * bins + j];
-                b[j] += cells[i * bins + j];
-            }
+        for &(i, j) in pairs {
+            a[i] += 1;
+            b[j] += 1;
         }
-        let total = a.iter().sum::<usize>();
-        if total == 0 {
+        let na = a
+            .iter()
+            .filter(|&&v| v > 0)
+            .count();
+        let nb = b
+            .iter()
+            .filter(|&&v| v > 0)
+            .count();
+        if na < 2 || nb < 2 {
             continue;
         }
-        df +=
-            a
-                .iter()
-                .filter(|&&v| v > 0)
-                .count()
-                .saturating_sub(1) *
-            b
-                .iter()
-                .filter(|&&v| v > 0)
-                .count()
-                .saturating_sub(1);
+        df += (na - 1) * (nb - 1);
+        let mut expected = vec![0.;bins*bins];
         for i in 0..bins {
             for j in 0..bins {
-                let expected = ((a[i] as f64) * (b[j] as f64)) / (total as f64);
-                if expected > 0.0 {
-                    chi += ((cells[i * bins + j] as f64) - expected).powi(2) / expected;
+                if a[i] == 0 || b[j] == 0 {
+                    continue;
+                }
+                let e = ((a[i] as f64) * (b[j] as f64)) / (pairs.len() as f64);
+                expected[i * bins + j] = e;
+                active += 1;
+                if e < c.min_expected {
+                    small += 1;
+                }
+                if e < 1.0 {
+                    below_one = true;
                 }
             }
         }
+        strata.push(Stratum {
+            x: pairs
+                .iter()
+                .map(|p| p.0)
+                .collect(),
+            y: pairs
+                .iter()
+                .map(|p| p.1)
+                .collect(),
+            expected,
+        });
     }
     if df == 0 {
-        return 1.0;
+        return None;
     }
-    ChiSquared::new(df as f64)
-        .map(|d| (1.0 - d.cdf(chi)).clamp(0.0, 1.0))
-        .unwrap_or(1.0)
+    let observed: f64 = strata
+        .iter()
+        .map(|s| statistic(s, &s.y, bins))
+        .sum();
+    if !below_one && (small as f64) / (active as f64) <= c.max_sparse_fraction {
+        return ChiSquared::new(df as f64)
+            .ok()
+            .map(|d| d.sf(observed).clamp(0.0, 1.0));
+    }
+    // Permute Y within each Z stratum, preserving both marginal counts.
+    let mut seed =
+        c.seed ^
+        (x.min(y) as u64).wrapping_mul(0x9e3779b97f4a7c15) ^
+        (x.max(y) as u64).rotate_left(23);
+    for &v in z {
+        seed = seed.rotate_left(11) ^ (v as u64).wrapping_add(0x517cc1b727220a95);
+    }
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    let mut exceed = 0usize;
+    for _ in 0..c.permutations {
+        let mut value = 0.0;
+        for s in &strata {
+            let mut ys = s.y.clone();
+            ys.shuffle(&mut rng);
+            value += statistic(s, &ys, bins);
+        }
+        if value >= observed - 1e-10 {
+            exceed += 1;
+        }
+    }
+    Some(((exceed + 1) as f64) / ((c.permutations + 1) as f64))
 }
 /// Enumerate conditioning sets until a test succeeds.
 fn test_sets(
@@ -188,17 +290,50 @@ fn test_sets(
     }
     false
 }
+
+/// Cache tests across alpha levels and enforce the configured work budget.
+struct Tests<'a> {
+    rows: &'a [Vec<usize>],
+    config: &'a RcdConfig,
+    cache: HashMap<(usize, usize, Vec<usize>), Option<f64>>,
+    exhausted: bool,
+}
+impl Tests<'_> {
+    fn p(&mut self, x: usize, y: usize, z: &[usize]) -> Option<f64> {
+        let mut z = z.to_vec();
+        z.sort_unstable();
+        z.dedup();
+        let key = (x.min(y), x.max(y), z);
+        if let Some(p) = self.cache.get(&key) {
+            return *p;
+        }
+        if self.cache.len() >= self.config.max_ci_tests {
+            self.exhausted = true;
+            return None;
+        }
+        let p = chi_p(self.rows, key.0, key.1, &key.2, self.config.bins, self.config);
+        self.cache.insert(key, p);
+        p
+    }
+}
 /// Returns candidate metrics associated with the incident indicator.
 /// Rank candidate metrics associated with the incident indicator.
 pub fn find_root_causes(normal: &Frame, abnormal: &Frame, c: &RcdConfig) -> Result<Vec<String>> {
     normal.compatible(abnormal)?;
     if
         c.gamma < 2 ||
-        c.gamma > 32 ||
+        c.gamma > 256 ||
         c.bins < 2 ||
-        c.bins > 32 ||
-        c.max_conditioning > 3 ||
+        c.bins > 64 ||
+        c.max_conditioning > 8 ||
         c.start_alpha <= 0.0 ||
+        c.permutations == 0 ||
+        c.permutations > 100_000 ||
+        c.max_ci_tests == 0 ||
+        !c.min_expected.is_finite() ||
+        c.min_expected <= 0.0 ||
+        !c.max_sparse_fraction.is_finite() ||
+        !(0.0..=1.0).contains(&c.max_sparse_fraction) ||
         c.alpha_step <= 0.0 ||
         c.alpha_limit > 1.0 ||
         c.start_alpha >= c.alpha_limit ||
@@ -240,15 +375,23 @@ pub fn find_root_causes(normal: &Frame, abnormal: &Frame, c: &RcdConfig) -> Resu
         row.push(usize::from(i >= normal.rows.len()));
         rows.push(row);
     }
-    let bins = c.bins;
-    let select = |ids: &[usize]| -> Vec<(usize, f64)> {
+    let mut tests = Tests { rows: &rows, config: c, cache: HashMap::new(), exhausted: false };
+    let select = |ids: &[usize], tests: &mut Tests<'_>| -> Vec<(usize, f64)> {
         let mut candidates = ids.to_vec();
         let mut last = vec![];
-        let mut alpha = c.start_alpha;
-        while alpha < c.alpha_limit && alpha.is_finite() {
+        for level in 0..=1000 {
+            let alpha = c.start_alpha + (level as f64) * c.alpha_step;
+            if alpha >= c.alpha_limit || !alpha.is_finite() {
+                break;
+            }
+            if tests.exhausted {
+                break;
+            }
             let mut current = vec![];
             for &i in &candidates {
-                let p = chi_p(&rows, i, n, &[], bins);
+                let Some(p) = tests.p(i, n, &[]) else {
+                    continue;
+                };
                 let others: Vec<_> = candidates
                     .iter()
                     .copied()
@@ -269,7 +412,7 @@ pub fn find_root_causes(normal: &Frame, abnormal: &Frame, c: &RcdConfig) -> Resu
                                 .iter()
                                 .map(|&j| others[j])
                                 .collect();
-                            chi_p(&rows, i, n, &z, bins) > alpha
+                            tests.exhausted || tests.p(i, n, &z).is_some_and(|p| p > alpha)
                         })
                     );
                 }
@@ -280,7 +423,6 @@ pub fn find_root_causes(normal: &Frame, abnormal: &Frame, c: &RcdConfig) -> Resu
             if !current.is_empty() {
                 last = current.clone();
             }
-            alpha += c.alpha_step;
         }
         last.sort_by(|a, b| a.1.total_cmp(&b.1));
         last
@@ -292,12 +434,15 @@ pub fn find_root_causes(normal: &Frame, abnormal: &Frame, c: &RcdConfig) -> Resu
         let mut next = vec![];
         for chunk in ids.chunks(c.gamma) {
             next.extend(
-                select(chunk)
+                select(chunk, &mut tests)
                     .into_iter()
                     .map(|x| x.0)
             );
         }
         ids = next;
+        if tests.exhausted {
+            return Err("RCD conditional test budget exceeded".into());
+        }
         if ids.len() <= c.gamma || ids.len() >= old {
             break;
         }
@@ -305,7 +450,10 @@ pub fn find_root_causes(normal: &Frame, abnormal: &Frame, c: &RcdConfig) -> Resu
     if ids.is_empty() {
         return Ok(vec![]);
     }
-    let mut result = select(&ids);
+    let mut result = select(&ids, &mut tests);
+    if tests.exhausted {
+        return Err("RCD conditional test budget exceeded".into());
+    }
     if !c.localized {
         // Global skeleton also conditions on all metric variables.
         result.retain(|&(i, _)| {
@@ -321,11 +469,14 @@ pub fn find_root_causes(normal: &Frame, abnormal: &Frame, c: &RcdConfig) -> Resu
                             .iter()
                             .map(|&j| others[j])
                             .collect();
-                        chi_p(&rows, i, n, &z, bins) > c.start_alpha
+                        tests.exhausted || tests.p(i, n, &z).is_some_and(|p| p > c.start_alpha)
                     })
                 )
             )
         });
+    }
+    if tests.exhausted {
+        return Err("RCD conditional test budget exceeded".into());
     }
     Ok(
         result
@@ -383,9 +534,39 @@ mod tests {
     #[test]
     fn chi_square_detects_dependence() {
         let rows: Vec<_> = (0..100).map(|i| vec![i % 2, i % 2]).collect();
-        assert!(chi_p(&rows, 0, 1, &[], 2) < 0.001);
+        let config = RcdConfig { bins: 2, ..Default::default() };
+        assert!(chi_p(&rows, 0, 1, &[], 2, &config).unwrap() < 0.001);
         let independent: Vec<_> = (0..100).map(|i| vec![i % 2, (i / 2) % 2]).collect();
-        assert!(chi_p(&independent, 0, 1, &[], 2) > 0.99);
+        assert!(chi_p(&independent, 0, 1, &[], 2, &config).unwrap() > 0.99);
+    }
+    #[test]
+    fn sparse_tables_use_reproducible_permutations() {
+        let rows = vec![vec![0, 0], vec![0, 0], vec![1, 1], vec![1, 1]];
+        let config = RcdConfig { bins: 2, permutations: 199, ..Default::default() };
+        let p = chi_p(&rows, 0, 1, &[], 2, &config).unwrap();
+        assert!(p > 0.0 && p <= 1.0);
+        assert_eq!(Some(p), chi_p(&rows, 0, 1, &[], 2, &config));
+    }
+    #[test]
+    fn constant_strata_are_inconclusive() {
+        let rows = vec![vec![0, 0, 0], vec![1, 1, 1]];
+        assert!(chi_p(&rows, 0, 1, &[2], 2, &RcdConfig::default()).is_none());
+    }
+    #[test]
+    fn test_budget_is_enforced() {
+        let rows = vec![vec![0, 0, 0], vec![1, 1, 1]];
+        let config = RcdConfig { bins: 2, max_ci_tests: 1, ..Default::default() };
+        let mut tests = Tests {
+            rows: &rows,
+            config: &config,
+            cache: HashMap::new(),
+            exhausted: false,
+        };
+        tests.p(0, 1, &[]);
+        tests.p(1, 0, &[]);
+        assert!(!tests.exhausted);
+        tests.p(0, 2, &[]);
+        assert!(tests.exhausted);
     }
     #[test]
     fn identifies_shift_and_rejects_invalid_config() {
