@@ -121,6 +121,7 @@ running a command-line application.
 | Root cause discovery | `rcd::find_root_causes` | Localized conditional chi-square search with chunking |
 | PC | `discovery::pc` | Stable skeleton, Gaussian conditional tests, collider orientation and DAG conversion |
 | FCI | `causalens::fci` | Fast Causal Inference algorithm |
+| Fault Tree Analysis | `causalens:fault_trrr` | Fault tree analysis |
 | GES / FGES | `discovery::equivalence_search` | Bounded Gaussian BIC equivalence search, shared implementation |
 | LiNGAM | `discovery::lingam` | Direct ordering with entropy contrast and linear coefficients |
 | Domain knowledge | `discovery::Knowledge` | Root, leaf, forbidden and required links |
