@@ -120,6 +120,7 @@ running a command-line application.
 | Hypothesis testing | `analyzers::HypothesisTesting` | Linear regression residuals, max/min/sum aggregation, optional descendant adjustment |
 | Root cause discovery | `rcd::find_root_causes` | Localized conditional chi-square search with chunking |
 | PC | `discovery::pc` | Stable skeleton, Gaussian conditional tests, collider orientation and DAG conversion |
+| State interactions | `discovery::state_interactions` | State interactions capability |
 | FCI | `causalens::fci` | Fast Causal Inference algorithm |
 | Fault Tree Analysis | `causalens:fault_tree` | Fault tree analysis |
 | mRMR | `causalens:mrmr` | mimimum Redundancy and Maximum Relevance |
