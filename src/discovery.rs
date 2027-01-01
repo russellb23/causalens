@@ -1,3 +1,6 @@
+/// State interaction matrices
+pub mod state_interaction;
+
 use crate::{ Frame, Result, graph::Graph, stats::{ correlation, mean } };
 use nalgebra::{ DMatrix, DVector };
 use serde::{ Serialize, Deserialize };
